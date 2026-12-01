@@ -4,7 +4,7 @@ baidu-aip==4.16.13
 pillow==13.0.0
 fuzzywuzzy==0.18.0
 python-levenshtein==0.27.3
-qbittorrent-api==2026.10.1
+qbittorrent-api==2026.11.0
 transmission-rpc==7.0.12
 deluge-client==1.10.2
 flexget==3.22.10
