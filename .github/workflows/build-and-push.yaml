@@ -1,11 +1,24 @@
-name: Build and Push FlexGet Docker Image
+name: Build and Push Docker Image
 
 on:
   workflow_dispatch:
+    inputs:
+      custom_tag:
+        description: '可选：手动指定额外镜像标签（留空则自动提取）'
+        required: false
+        default: ''
   push:
     branches: [ "main" ]
     paths:
       - 'requirements.txt'
+      - 'Dockerfile'
+      - 'VERSION'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'requirements.txt'
+      - 'Dockerfile'
+      - 'VERSION'
 
 permissions:
   contents: read
@@ -15,7 +28,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  REGISTRY_IMAGE: proteinpig/flexget
+  # 默认使用 <GitHub用户名>/<仓库名>，如需自定义可直接修改此处
+  REGISTRY_IMAGE: ${{ github.repository_owner }}/${{ github.event.repository.name }}
 
 jobs:
   build:
@@ -29,54 +43,92 @@ jobs:
           # - linux/arm64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
-      - name: Read version from requirements.txt
+      - name: Extract and validate application version
         id: extract_app_version
         run: |
-          FLEXGET_VERSION=$(grep '^flexget==' requirements.txt | cut -d '=' -f 3)
-          echo "app_version=$FLEXGET_VERSION" >> "$GITHUB_OUTPUT"
+          VERSION=""
+          # 1. 优先使用手动触发传入的 custom_tag
+          if [ -n "${{ inputs.custom_tag }}" ]; then
+            VERSION="${{ inputs.custom_tag }}"
+          # 2. 其次读取根目录 VERSION 文件（适合通用项目）
+          elif [ -f "VERSION" ] && [ -s "VERSION" ]; then
+            VERSION=$(tr -d '[:space:]' < VERSION)
+          # 3. 再次读取 requirements.txt 中的主依赖（兼容带有 # main-package 注释或首个 == 依赖）
+          elif [ -f "requirements.txt" ]; then
+            MAIN_LINE=$(grep -E '#.*main-package' requirements.txt || grep -E '^[a-zA-Z0-9_.-]+==' requirements.txt | head -n 1 || true)
+            if [ -n "$MAIN_LINE" ]; then
+              VERSION=$(echo "$MAIN_LINE" | sed 's/#.*//' | awk -F'==' '{print $2}' | tr -d '[:space:]')
+            fi
+          fi
 
-      - name: Prepare
+          # 4. 兜底使用日期+短SHA，确保纯基础镜像/无显式版本号项目也能正常推送
+          if [ -z "$VERSION" ]; then
+            VERSION="$(date -u +'%Y.%m.%d')-${GITHUB_SHA::7}"
+          fi
+
+          echo "Resolved image tag version: $VERSION"
+          echo "app_version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare platform pair
         run: |
           platform=${{ matrix.platform }}
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY_IMAGE }}
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v3
 
+      # PR 阶段：仅构建验证，不推送
+      - name: Build test (PR only)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          push: false
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
+
+      # 正式发布阶段：按 digest 推送并更新缓存
       - name: Build and push by digest
+        if: github.event_name != 'pull_request'
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@v6
         with:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ env.REGISTRY_IMAGE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
 
       - name: Export digest
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p ${{ runner.temp }}/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
         with:
           name: digests-${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
@@ -86,24 +138,25 @@ jobs:
   merge:
     runs-on: ubuntu-latest
     needs: build
+    if: github.event_name != 'pull_request'
     env:
       APP_VERSION: ${{ needs.build.outputs.app_version }}
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v3
 
       - name: Create multi-arch manifest and push
         working-directory: ${{ runner.temp }}/digests
@@ -115,7 +168,7 @@ jobs:
 
   cleanup-artifacts:
     name: Remove temporary workflow artifacts
-    if: ${{ always() }}
+    if: ${{ always() && github.event_name != 'pull_request' }}
     needs: [build, merge]
     runs-on: ubuntu-latest
     permissions:
