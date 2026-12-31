@@ -27,10 +27,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # 默认使用 <GitHub用户名>/<仓库名>，如需自定义可直接修改此处
-  REGISTRY_IMAGE: ${{ github.repository_owner }}/${{ github.event.repository.name }}
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -42,6 +38,12 @@ jobs:
           - linux/amd64
           # - linux/arm64
     steps:
+      # 默认使用 <GitHub用户名>/<仓库名>，如需自定义可直接修改此处
+      - name: Set lowercase image name
+        run: |
+          IMAGE=$(echo "${{ github.repository_owner }}/${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
+          echo "REGISTRY_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -142,6 +144,12 @@ jobs:
     env:
       APP_VERSION: ${{ needs.build.outputs.app_version }}
     steps:
+      # 默认使用 <GitHub用户名>/<仓库名>，如需自定义可直接修改此处
+      - name: Set lowercase image name
+        run: |
+          IMAGE=$(echo "${{ github.repository_owner }}/${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
+          echo "REGISTRY_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
       - name: Download digests
         uses: actions/download-artifact@v4
         with:
